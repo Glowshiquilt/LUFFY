@@ -1,0 +1,127 @@
+name: Update TODO README
+
+on:
+  workflow_dispatch:
+
+jobs:
+  update-todo:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Update README TODO section
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+
+          ROOT = Path('.')
+          TITLE = '### 📝 Complete TODO List'
+          ITEM_RE = re.compile(r'^- \[ \] \*\*(?P<path>[^*]+):(?P<line>\d+)\*\* - (?P<text>.*)$')
+          TODO_RE = re.compile(r'^\s*#\s*TODO\b\s*:?\s*(.*?)\s*$')
+
+          def norm(path: str) -> str:
+              return path.removeprefix('./').replace('\\', '/')
+
+          def run_git(*args: str) -> str:
+              return subprocess.check_output(['git', *args], text=True).strip()
+
+          try:
+              subprocess.run(['git', 'rev-parse', '--verify', 'origin/main'], check=True, capture_output=True)
+          except subprocess.CalledProcessError:
+              subprocess.run(['git', 'fetch', 'origin', 'main'], check=True)
+
+          # Search every Python file in the checked-out development branch.
+          all_py = []
+          for path in ROOT.rglob('*.py'):
+              parts = set(path.parts)
+              if '.git' not in parts and '.venv' not in parts:
+                  all_py.append(path)
+          all_py.sort()
+
+          total_todos = 0
+          for path in all_py:
+              for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+                  if TODO_RE.match(line):
+                      total_todos += 1
+          print(f'Scanned {len(all_py)} Python files and found {total_todos} TODO comment(s).')
+
+          changed = run_git('diff', '--name-only', 'origin/main...HEAD').splitlines()
+          changed_py = [norm(p) for p in changed if p.endswith('.py')]
+          print('Changed Python files from main to dev:', changed_py)
+
+          def extract_todos(path_str: str):
+              path = Path(path_str)
+              items = []
+              for line_no, line in enumerate(path.read_text(encoding='utf-8', errors='replace').splitlines(), start=1):
+                  match = TODO_RE.match(line)
+                  if match:
+                      items.append((line_no, match.group(1).strip()))
+              return items
+
+          readme_path = ROOT / 'README.md'
+          lines = readme_path.read_text(encoding='utf-8').splitlines()
+
+          title_idx = next(i for i, line in enumerate(lines) if line.strip() == TITLE)
+          heading_idx = next(i for i in range(title_idx + 1, len(lines)) if lines[i].startswith('## '))
+
+          entries = []
+          for line_idx in range(title_idx + 1, heading_idx):
+              match = ITEM_RE.match(lines[line_idx])
+              if match:
+                  entries.append({
+                      'path': norm(match.group('path')),
+                      'line': int(match.group('line')),
+                      'text': match.group('text'),
+                      'output': lines[line_idx],
+                  })
+
+          changed_set = set(changed_py)
+          entries = [entry for entry in entries if entry['path'] not in changed_set]
+
+          for changed_path in changed_py:
+              print(f'Current TODOs in {changed_path}:')
+              for line_no, text in extract_todos(changed_path):
+                  print(f'  {line_no}: {text}')
+                  entries.append({
+                      'path': changed_path,
+                      'line': line_no,
+                      'text': text,
+                      'output': f'- [ ] **{changed_path}:{line_no}** - {text}',
+                  })
+
+          entries.sort(key=lambda entry: (entry['path'], entry['line']))
+
+          # Validate ordering and that changed files now match the code.
+          for left, right in zip(entries, entries[1:]):
+              assert (left['path'], left['line']) <= (right['path'], right['line']), 'TODO entries are not sorted'
+          for changed_path in changed_py:
+              code_items = extract_todos(changed_path)
+              readme_items = [(e['line'], e['text']) for e in entries if e['path'] == changed_path]
+              assert readme_items == code_items, f'README mismatch for {changed_path}'
+
+          new_lines = lines[:title_idx + 1] + [''] + [entry['output'] for entry in entries] + [''] + lines[heading_idx:]
+          readme_path.write_text('\n'.join(new_lines) + '\n', encoding='utf-8')
+          print(f'Updated README.md TODO section with {len(entries)} item(s).')
+          PY
+
+      - name: Commit and push README update
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          if git diff --cached --quiet; then
+            echo "README.md is already up to date."
+          else
+            git commit -m "docs: update TODO list for dev implementation"
+            git push origin HEAD:dev
+          fi
